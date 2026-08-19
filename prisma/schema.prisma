@@ -1,0 +1,406 @@
+// N5Deal — Prisma schema (prototype)
+// Contract owner: architect agent. See docs/architecture.md for the API contract and RBAC rules.
+//
+// Conventions (skill: prisma-schema):
+//  - Every model has: id (cuid), createdAt, updatedAt.
+//  - Soft-delete only: Platform Manager changes `User.status` / `Asset.status`, never DELETEs rows.
+//  - No `onDelete: Cascade` on User -> Asset / Conversation / Message: history must survive
+//    suspension/removal so admins can still audit it. All FKs are Restrict.
+//  - Every status-like field is a Prisma enum, never a free-form string.
+//  - Money is stored as Int in WHOLE UNITS of `currency` (USD by default), no cents.
+//    Rationale: SQLite has no native decimal, and Prisma `Decimal` objects are not
+//    serializable across the React Server Component boundary without manual conversion.
+//    Max Int (~2.1e9) is far above the prototype's asset price range.
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/// Role is assigned at registration and is IMMUTABLE afterwards.
+/// PLATFORM_MANAGER accounts are created only by seed/admin, never via public signup.
+enum Role {
+  SELLER
+  BUYER
+  PLATFORM_MANAGER
+}
+
+/// Account lifecycle (soft-delete). See skill `rbac`:
+///  ACTIVE    — full access per role.
+///  SUSPENDED — read-only on own data, every mutation is rejected with 403.
+///  REMOVED   — no access at all; session is invalidated on the next request.
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  REMOVED
+}
+
+/// Asset lifecycle, independent of the owner's AccountStatus.
+///  DRAFT    — visible to owner + Platform Manager only.
+///  ACTIVE   — publicly listed.
+///  PENDING  — deal in progress (LOI/DD), still visible but not open for new offers.
+///  SOLD     — closed deal, kept for history.
+///  ARCHIVED — soft-deleted by the seller or by a Platform Manager.
+enum AssetStatus {
+  DRAFT
+  ACTIVE
+  PENDING
+  SOLD
+  ARCHIVED
+}
+
+/// What is actually being sold.
+enum AssetType {
+  OPERATING_BUSINESS
+  STARTUP
+  EQUITY_STAKE
+  REAL_ESTATE
+  DEBT_PORTFOLIO
+  IP_ASSET
+}
+
+/// Deal structure offered by the seller.
+enum DealType {
+  FULL_ACQUISITION
+  MAJORITY_STAKE
+  MINORITY_STAKE
+  ASSET_SALE
+  MERGER
+}
+
+/// Shared taxonomy used by Asset.industry and BuyerIndustryInterest.industry.
+enum Industry {
+  SAAS
+  ECOMMERCE
+  MANUFACTURING
+  HEALTHCARE
+  REAL_ESTATE
+  FINTECH
+  LOGISTICS
+  EDUCATION
+  ENERGY
+  HOSPITALITY
+  MEDIA
+  AGRICULTURE
+  OTHER
+}
+
+/// Shared taxonomy used by Asset.region, SellerProfile.region and BuyerRegionInterest.region.
+enum Region {
+  NORTH_AMERICA
+  LATIN_AMERICA
+  EUROPE
+  MIDDLE_EAST
+  AFRICA
+  ASIA
+  OCEANIA
+}
+
+/// Kind of acquirer — used by sellers to filter the buyer directory.
+enum BuyerType {
+  INDIVIDUAL
+  STRATEGIC
+  PE_FUND
+  VENTURE_FUND
+  FAMILY_OFFICE
+  SEARCH_FUND
+}
+
+enum ConversationStatus {
+  OPEN
+  CLOSED
+}
+
+/// Who opened the thread — useful for "incoming requests" UI on both sides.
+enum ConversationInitiator {
+  BUYER
+  SELLER
+}
+
+/// Actions performed by a PLATFORM_MANAGER, recorded in AuditLog.
+enum AuditAction {
+  USER_SUSPENDED
+  USER_REINSTATED
+  USER_REMOVED
+  ASSET_STATUS_CHANGED
+  ASSET_ARCHIVED
+}
+
+enum AuditTargetType {
+  USER
+  ASSET
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+/// Single identity table for all three roles.
+/// Sessions are stateless JWTs in an httpOnly cookie, so there is no Session table:
+/// the guard re-reads this row on every protected request, which makes
+/// suspend/remove take effect immediately without session bookkeeping.
+model User {
+  id           String        @id @default(cuid())
+  email        String        @unique
+  passwordHash String
+  role         Role
+  status       AccountStatus @default(ACTIVE)
+
+  /// Display name shown in listings/chat headers; profile-specific data lives in the profiles.
+  name String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sellerProfile SellerProfile?
+  buyerProfile  BuyerProfile?
+
+  assets Asset[] @relation("AssetSeller")
+
+  buyerConversations  Conversation[] @relation("ConversationBuyer")
+  sellerConversations Conversation[] @relation("ConversationSeller")
+  sentMessages        Message[]      @relation("MessageSender")
+
+  auditLogsPerformed AuditLog[] @relation("AuditActor")
+
+  @@index([role, status])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// Profiles (1:1 with User, one per role; PLATFORM_MANAGER has neither)
+// ---------------------------------------------------------------------------
+
+model SellerProfile {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  companyName String
+  contactName String
+  /// One-line pitch shown on the seller card.
+  headline    String?
+  bio         String?
+  website     String?
+  phone       String?
+
+  /// Where the seller mainly operates; assets carry their own region.
+  region          Region?
+  primaryIndustry Industry?
+
+  /// Manually verified by a Platform Manager (badge in UI). No workflow behind it in the prototype.
+  isVerified Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([region, primaryIndustry])
+}
+
+model BuyerProfile {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  /// Fund / company name, or the individual's public name.
+  displayName String
+  contactName String
+  headline    String?
+  bio         String?
+  website     String?
+  phone       String?
+
+  buyerType BuyerType @default(INDIVIDUAL)
+
+  /// Investment ticket range, whole units of `currency`. min <= max enforced in the API layer.
+  checkSizeMin Int    @default(0)
+  checkSizeMax Int
+  currency     String @default("USD")
+
+  /// Optional stated timeline, e.g. "3-6 months".
+  acquisitionTimeline String?
+
+  /// Seller-side directory listing can be hidden by the buyer.
+  isPublic Boolean @default(true)
+
+  industries BuyerIndustryInterest[]
+  regions    BuyerRegionInterest[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([buyerType])
+  @@index([checkSizeMin, checkSizeMax])
+}
+
+/// Many-to-many between BuyerProfile and the Industry taxonomy.
+/// A join table instead of a scalar list because SQLite has no array type,
+/// and it keeps `where: { industries: { some: { industry: SAAS } } }` filtering exact.
+model BuyerIndustryInterest {
+  id             String       @id @default(cuid())
+  buyerProfileId String
+  buyerProfile   BuyerProfile @relation(fields: [buyerProfileId], references: [id], onDelete: Cascade)
+  industry       Industry
+
+  createdAt DateTime @default(now())
+
+  @@unique([buyerProfileId, industry])
+  @@index([industry])
+}
+
+/// Same as BuyerIndustryInterest, for geography.
+model BuyerRegionInterest {
+  id             String       @id @default(cuid())
+  buyerProfileId String
+  buyerProfile   BuyerProfile @relation(fields: [buyerProfileId], references: [id], onDelete: Cascade)
+  region         Region
+
+  createdAt DateTime @default(now())
+
+  @@unique([buyerProfileId, region])
+  @@index([region])
+}
+
+// ---------------------------------------------------------------------------
+// Marketplace
+// ---------------------------------------------------------------------------
+
+/// A deal / financial asset published by a seller.
+/// `sellerId` points at User (not SellerProfile) so ownership checks stay a single
+/// comparison against `session.user.id`.
+model Asset {
+  id       String @id @default(cuid())
+  sellerId String
+  seller   User   @relation("AssetSeller", fields: [sellerId], references: [id], onDelete: Restrict)
+
+  title       String
+  /// Short teaser for the listing card.
+  summary     String?
+  description String
+
+  type     AssetType @default(OPERATING_BUSINESS)
+  dealType DealType  @default(FULL_ACQUISITION)
+  industry Industry
+  region   Region
+  /// Free-form location detail under the region, e.g. "Berlin, Germany".
+  location String?
+
+  currency      String @default("USD")
+  /// Whole units of `currency`. revenue/ebitda are optional (early-stage assets),
+  /// ebitda may be negative.
+  askingPrice   Int
+  revenue       Int?
+  ebitda        Int?
+  employeeCount Int?
+  foundedYear   Int?
+
+  status      AssetStatus @default(DRAFT)
+  publishedAt DateTime?
+
+  conversations Conversation[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Listing filter path (industry + region + status), per skill `prisma-schema`.
+  @@index([industry, region, status])
+  @@index([status, askingPrice])
+  @@index([sellerId, status])
+  @@index([type])
+}
+
+// ---------------------------------------------------------------------------
+// Messaging
+// ---------------------------------------------------------------------------
+
+/// One thread between a buyer and a seller, normally scoped to one asset.
+/// `assetId` is nullable to allow a seller to contact a buyer from the buyer directory
+/// before any specific asset is on the table.
+///
+/// NOTE for backend: the composite unique below does NOT dedupe threads where
+/// assetId IS NULL (SQLite treats NULLs as distinct). For asset-less threads the API
+/// must do an explicit `findFirst({ buyerId, sellerId, assetId: null })` before creating.
+model Conversation {
+  id String @id @default(cuid())
+
+  assetId String?
+  asset   Asset?  @relation(fields: [assetId], references: [id], onDelete: Restrict)
+
+  buyerId String
+  buyer   User   @relation("ConversationBuyer", fields: [buyerId], references: [id], onDelete: Restrict)
+
+  sellerId String
+  seller   User   @relation("ConversationSeller", fields: [sellerId], references: [id], onDelete: Restrict)
+
+  initiatedBy ConversationInitiator
+  status      ConversationStatus    @default(OPEN)
+
+  /// Denormalised for inbox sorting; the API updates it on every new message.
+  lastMessageAt DateTime?
+
+  messages Message[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([buyerId, sellerId, assetId])
+  @@index([buyerId, lastMessageAt])
+  @@index([sellerId, lastMessageAt])
+  @@index([assetId])
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  senderId String
+  sender   User   @relation("MessageSender", fields: [senderId], references: [id], onDelete: Restrict)
+
+  body String
+
+  /// Null = unread by the recipient. Single-recipient threads, so one timestamp is enough.
+  readAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([conversationId, createdAt])
+  @@index([senderId])
+}
+
+// ---------------------------------------------------------------------------
+// Moderation audit trail
+// ---------------------------------------------------------------------------
+
+/// Append-only log of Platform Manager actions. Never updated or deleted by the API.
+/// `targetId` is an untyped id (no FK) so a single table can cover users and assets.
+model AuditLog {
+  id      String @id @default(cuid())
+  actorId String
+  actor   User   @relation("AuditActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  action     AuditAction
+  targetType AuditTargetType
+  targetId   String
+
+  /// Optional free-text reason entered by the manager.
+  note          String?
+  /// Status before/after the action, as enum names, for a readable history.
+  previousValue String?
+  newValue      String?
+
+  createdAt DateTime @default(now())
+
+  @@index([targetType, targetId])
+  @@index([actorId, createdAt])
+  @@index([createdAt])
+}
