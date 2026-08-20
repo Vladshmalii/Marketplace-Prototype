@@ -13,7 +13,7 @@
 //    Max Int (~2.1e9) is far above the prototype's asset price range.
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
